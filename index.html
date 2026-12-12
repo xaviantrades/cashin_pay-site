@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CashinFX Payment</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#f4f6f8;margin:0;padding:16px;color:#111}
+  .card{max-width:420px;margin:40px auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.08)}
+  h1{font-size:20px;margin:0 0 12px}
+  .row{display:flex;justify-content:space-between;padding:6px 0;font-size:14px}
+  .total{font-weight:700;border-top:1px solid #eee;margin-top:8px;padding-top:10px}
+  label{display:block;font-size:13px;margin:16px 0 6px}
+  input{width:100%;box-sizing:border-box;padding:10px;border:1px solid #ccc;border-radius:8px;font-size:16px}
+  button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:8px;background:#111;color:#fff;font-size:16px;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  .secondary{background:#fff;color:#111;border:1px solid #ccc;margin-top:8px}
+  .err{color:#b00020;font-size:14px;margin-top:12px}
+  .muted{color:#666;font-size:13px}
+</style>
+</head>
+<body>
+<div class="card" id="app"><p class="muted">Loading…</p></div>
+
+<script>
+const API = "https://api.cashinfx.com/payment-request";
+const app = document.getElementById("app");
+
+// ---------- read the payment request from the URL fragment ----------
+function b64urlDecode(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  s += "=".repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(s);
+  const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function readPayload() {
+  const m = location.hash.match(/^#d=([A-Za-z0-9_-]+)$/);
+  // Remove the token from the address bar and history straight away.
+  history.replaceState(null, "", location.pathname);
+  if (!m) return null;
+  try {
+    const p = JSON.parse(b64urlDecode(m[1]));
+    if (p.v !== 1) return null;
+    if (!/^chl_[a-z0-9]+$/.test(p.orderId || "")) return null;
+    const age = (Date.now() - new Date(p.issuedAt).getTime()) / 1000;
+    if (!(age >= 0 && age < 1800)) return { expired: true };
+    return p;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Only send the buyer back to the main site.
+function safeReturn(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:" && ["cashinfx.com", "www.cashinfx.com"].includes(u.hostname)) {
+      return u;
+    }
+  } catch (_) {}
+  return new URL("https://cashinfx.com/#/dashboard/buy");
+}
+
+function backUrl(payload, status) {
+  const u = safeReturn(payload.returnUrl);
+  const hash = u.hash || "#/dashboard/buy";
+  return `${u.origin}${u.pathname}${hash}?order=${encodeURIComponent(payload.orderId)}&status=${status}`;
+}
+
+// ---------- helpers ----------
+function el(tag, props = {}, ...children) {
+  const n = document.createElement(tag);
+  Object.assign(n, props);
+  n.append(...children);
+  return n;
+}
+function row(label, value, cls = "") {
+  return el("div", { className: "row " + cls },
+    el("span", { textContent: label }),
+    el("span", { textContent: value }));
+}
+function fmtUGX(n) {
+  return "UGX " + Math.round(Number(n)).toLocaleString("en-US");
+}
+function normalizePhone(s) {
+  const d = String(s || "").replace(/[\s-]/g, "");
+  if (d.startsWith("+")) return d;
+  if (d.startsWith("256")) return "+" + d;
+  if (d.startsWith("0")) return "+256" + d.slice(1);
+  return d;
+}
+
+// ---------- screens ----------
+function message(text, payload) {
+  const links = [el("a", { href: payload ? backUrl(payload, "cancelled") : "https://cashinfx.com/#/dashboard/buy", textContent: "Back to CashinFX" })];
+  app.replaceChildren(
+    el("h1", { textContent: "Payment" }),
+    el("p", { className: "err", textContent: text }),
+    el("p", { className: "muted" }, ...links),
+  );
+}
+
+function confirm(p) {
+  const o = p.order;
+  const amount = Number(o.totalUGX) || 0;
+  const phoneInput = el("input", {
+    id: "phone", type: "tel", placeholder: "0780611480", autocomplete: "tel",
+    value: o.paymentPhone || "",
+  });
+  const msg = el("p", { className: "muted" });
+  const err = el("p", { className: "err" });
+  const pay = el("button", { textContent: `Pay ${fmtUGX(amount)}` });
+  const cancel = el("button", { className: "secondary", textContent: "Cancel" });
+
+  pay.onclick = () => submit(p, phoneInput, pay, cancel, msg, err, amount);
+  cancel.onclick = () => location.replace(backUrl(p, "cancelled"));
+
+  const rows = [row("Plan", o.programName || o.program)];
+  if (o.coupon) rows.push(row(`Coupon ${o.coupon}`, "-USD " + Number(o.discount || 0).toFixed(2)));
+  rows.push(row("Total", fmtUGX(amount), "total"));
+  rows.push(row("Payment", o.paymentMethodName || o.paymentMethod || ""));
+
+  app.replaceChildren(
+    el("h1", { textContent: "Confirm your payment" }),
+    ...rows,
+    el("label", { htmlFor: "phone", textContent: "Mobile money number" }),
+    phoneInput,
+    msg,
+    err,
+    pay,
+    cancel,
+  );
+}
+
+async function submit(p, phoneInput, pay, cancel, msg, err, amount) {
+  err.textContent = "";
+  const phone = normalizePhone(phoneInput.value);
+  if (!/^\+256\d{9}$/.test(phone)) {
+    err.textContent = "Enter a valid Ugandan number, e.g. 0780611480.";
+    return;
+  }
+  if (!(amount > 0)) {
+    err.textContent = "Invalid amount. Start again from cashinfx.com.";
+    return;
+  }
+
+  pay.disabled = cancel.disabled = true;
+  pay.textContent = "Sending request…";
+
+  try {
+    const r = await fetch(API, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        phone_number: phone,
+        amount: amount,
+        uuid: crypto.randomUUID(),
+      }),
+    });
+    const data = await r.json().catch(() => ({}));
+
+    if (r.ok && data.status === "success") {
+      msg.textContent = "Approve the payment prompt on your phone. Redirecting…";
+      location.replace(backUrl(p, "pending"));
+    } else {
+      throw new Error(data.message || data.error || "Payment could not be started. Try again.");
+    }
+  } catch (e) {
+    err.textContent = e.message || "Network error. Check your connection and try again.";
+    pay.disabled = cancel.disabled = false;
+    pay.textContent = "Try again";
+  }
+}
+
+// ---------- start ----------
+const payload = readPayload();
+if (!payload) {
+  message("No payment request found. Start again from cashinfx.com.");
+} else if (payload.expired) {
+  message("This payment link has expired. Start again from cashinfx.com.");
+} else {
+  confirm(payload);
+}
+</script>
+</body>
+</html>
